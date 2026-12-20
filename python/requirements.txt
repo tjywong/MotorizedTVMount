@@ -1,0 +1,6 @@
+numpy
+onnxruntime
+# If onnxruntime fails to install on the board, delete it: body detection then runs on
+# OpenCV's DNN module instead, only if the board's OpenCV has one (MotorMount's doesn't).
+# OpenCV (cv2) comes with the board's Python image, built with GStreamer for the
+# camera. Listing opencv-python-headless here makes the install fail.

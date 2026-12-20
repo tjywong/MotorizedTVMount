@@ -1,0 +1,6 @@
+name: TV Tracker
+description: Turns the TV on its two scissor lifts to follow the person in front of it, with a live camera view, manual controls and an emergency stop
+icon: 📺
+ports: []
+bricks:
+- arduino:web_ui: {}

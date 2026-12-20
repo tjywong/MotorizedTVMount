@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TV Tracker</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>TV Tracker</h1>
+        <span id="mode-pill" class="pill idle">manual</span>
+        <span id="busy" class="pill idle">idle</span>
+        <span id="conn" class="pill off">connecting…</span>
+      </header>
+
+      <section id="estop-banner" class="estop-banner" hidden>
+        <strong>Emergency stop is on.</strong> Both motors stopped and the drivers are off.
+        <button id="estop-clear">Clear emergency stop</button>
+      </section>
+
+      <div class="stops">
+        <button id="estop" class="estop" title="Shortcut: Esc">EMERGENCY STOP</button>
+        <button id="stop" class="stop" title="Glide to a stop and return to manual">STOP</button>
+      </div>
+
+      <section class="card">
+        <h2>Camera <span id="cam-state" class="pill"></span></h2>
+        <div class="view-wrap">
+          <canvas id="view" width="480" height="270" aria-label="Webcam picture with the people the body detection found"></canvas>
+          <p id="view-msg" class="view-msg">waiting for the camera…</p>
+        </div>
+        <ul class="legend">
+          <li><i class="sw target"></i>Followed body</li>
+          <li><i class="sw other"></i>Other people</li>
+          <li><i class="sw com"></i>Centre of mass</li>
+          <li><i class="sw aim"></i>Aim (smoothed)</li>
+          <li><i class="sw centre"></i>Centre of picture</li>
+          <li><i class="sw band"></i>Deadband</li>
+        </ul>
+        <div class="row view-opts">
+          <label class="free"><input type="checkbox" id="mirror" /> Mirror view</label>
+          <label class="free"><input type="checkbox" id="show-pts" checked /> Show body points</label>
+        </div>
+        <div class="row pick-row">
+          <span id="pick-state" class="hint">Click a person in the picture to follow them.</span>
+          <button type="button" id="pick-clear" hidden>Follow the closest person</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Control</h2>
+        <div class="seg" role="radiogroup" aria-label="Control mode">
+          <label><input type="radio" name="mode" value="manual" checked /> Manual</label>
+          <label><input type="radio" name="mode" value="tracking" /> Tracking</label>
+        </div>
+        <div class="seg" role="radiogroup" aria-label="Who to follow">
+          <label><input type="radio" name="people" value="single" checked /> Closest person</label>
+          <label><input type="radio" name="people" value="multi" /> Middle of the group</label>
+        </div>
+        <label class="free"><input type="checkbox" id="reverse" /> Reverse tracking direction (tick if the TV turns away from people)</label>
+        <div class="stats track-stats">
+          <div><div class="tag">Status</div><div class="big" id="t-state">–</div></div>
+          <div><div class="tag">People</div><div class="big" id="t-people">–</div></div>
+          <div><div class="tag">Detections</div><div class="big" id="t-rate">–</div></div>
+          <div><div class="tag">Aim / TV</div><div class="big" id="t-aim">–</div></div>
+          <div><div class="tag">Swivel</div><div class="big" id="t-swivel">–</div></div>
+        </div>
+        <p class="cal-problem" id="t-msg" hidden></p>
+        <p class="hint">Tracking turns the TV toward the body's centre of mass (yellow ring), smoothed over several frames. It only starts turning once that point leaves the shaded deadband, never goes past <span id="t-limit">30</span>° either way, and stays inside each lift's end stops. <span id="t-backend"></span></p>
+      </section>
+
+      <fieldset id="manual" class="manual">
+        <legend class="manual-note">Manual controls are locked while tracking. Switch to Manual to use them.</legend>
+
+        <div class="row">
+          <button data-cmd="enable">Enable drivers</button>
+          <button data-cmd="disable">Disable drivers</button>
+          <button data-cmd="status">Status</button>
+        </div>
+
+        <form id="speed-form" class="speed">
+          <label for="speed-input">Max nut speed</label>
+          <input type="number" id="speed-input" step="any" min="0.5" max="20" />
+          <span class="unit">mm/s</span>
+          <label for="accel-input">Accel</label>
+          <input type="number" id="accel-input" step="any" min="1" max="200" />
+          <span class="unit">mm/s²</span>
+          <button type="submit">Set</button>
+        </form>
+
+        <section class="card tv" id="tv">
+          <h2>TV angle <span id="tv-compact" class="pill"></span></h2>
+          <div class="tv-top">
+            <div>
+              <div class="tag">Angle</div>
+              <div class="tv-angle" id="tv-angle">–</div>
+              <div class="tv-range" id="tv-range"></div>
+              <div class="tv-range" id="tv-swivel"></div>
+            </div>
+            <svg id="tv-view" viewBox="0 0 300 150" role="img" aria-label="Top view of the lifts and TV"></svg>
+          </div>
+          <div class="seg" role="radiogroup" aria-label="Tilt mode">
+            <label><input type="radio" name="tv-mode" value="compact" /> Most compact</label>
+            <label><input type="radio" name="tv-mode" value="fast" /> Fastest turning</label>
+          </div>
+          <p class="cal-problem" id="tv-error" hidden></p>
+          <div class="jog" id="tv-jog">
+            <button type="button" class="jog-btn" data-turn="1">◀ Turn left</button>
+            <select class="jog-step" id="tv-step" aria-label="Turn step">
+              <option value="0.1">0.1°</option><option value="0.5">0.5°</option>
+              <option value="1" selected>1°</option><option value="2">2°</option><option value="5">5°</option>
+            </select>
+            <button type="button" class="jog-btn" data-turn="-1">Turn right ▶</button>
+          </div>
+          <div class="row tv-row">
+            <button type="button" id="tv-level">Level (0°)</button>
+            <button type="button" id="tv-set-zero" title="Calibrate: the TV is straight now; both lifts' distances are adjusted to read the same">Set as 0°</button>
+            <button type="button" id="tv-reset-zero" hidden title="Remove the distance adjustments Set as 0° made">Reset 0°</button>
+            <form id="tv-goto">
+              <input type="number" step="any" id="tv-input" placeholder="angle °, + = left" aria-label="Angle in degrees, positive is left" />
+              <button type="submit">Go to angle</button>
+            </form>
+          </div>
+          <label class="free"><input type="checkbox" id="tv-keys" checked /> Arrow keys ← → turn the TV</label>
+          <label class="free"><input type="checkbox" id="tv-swap" /> Lift a is on my right (standing in front of the TV)</label>
+          <p class="hint">Left and right are as seen standing in front of the TV. <span id="tv-mode-hint"></span> Each lift stays at least <span id="tv-margin">10</span> mm inside its calibrated ends. If the TV isn't straight at 0°, turn it until it is and press Set as 0° <span id="tv-zero-note"></span>. Tap a button or arrow key for one step; hold it to keep turning.</p>
+        </section>
+
+        <div id="motors" class="motors"></div>
+
+        <section class="card">
+          <h2>Both motors</h2>
+          <div class="jog" data-motor="both">
+            <button type="button" class="jog-btn" data-dir="-1">− Retract</button>
+            <select class="jog-step" id="step-both" aria-label="Jog step for both motors">
+              <option value="0.1">0.1 mm</option><option value="0.5">0.5 mm</option>
+              <option value="1" selected>1 mm</option><option value="5">5 mm</option><option value="10">10 mm</option>
+            </select>
+            <button type="button" class="jog-btn" data-dir="1">Extend +</button>
+          </div>
+        </section>
+      </fieldset>
+
+      <section class="card">
+        <h2>Console</h2>
+        <pre id="log"></pre>
+        <form id="form">
+          <input id="line" autocomplete="off" spellcheck="false" placeholder="type a command, e.g. help, move a 800, ext both 250" />
+          <button type="submit">Send</button>
+        </form>
+        <p class="hint">Tap a jog button to move one step, or hold it to keep going. “+” extends. To set limits: tick <b>Free jog</b>, jog to the collapsed end, <b>Set lower limit here</b>, jog to the far end, <b>Set upper limit here</b>, then untick Free jog. Limits are saved on the board, and tracking needs them.</p>
+      </section>
+    </main>
+
+    <template id="motor-tpl">
+      <section class="card motor">
+        <h2>Motor <span class="name"></span> <span class="pill en"></span></h2>
+        <div class="stats">
+          <div><div class="tag">Steps</div><div class="big steps">–</div></div>
+          <div><div class="tag">Nut</div><div class="big nut">–</div></div>
+          <div><div class="tag">Extension</div><div class="big ext">–</div></div>
+          <div><div class="tag">Limit</div><div class="big limit">–</div></div>
+        </div>
+        <div class="travel">
+          <div class="travel-bar"><div class="travel-in"></div><div class="travel-pos"></div></div>
+          <div class="travel-labels"><span class="lo"></span><span class="hi"></span></div>
+        </div>
+        <div class="jog">
+          <button type="button" class="jog-btn" data-dir="-1">− Retract</button>
+          <select class="jog-step" aria-label="Jog step">
+            <option value="0.1">0.1 mm</option><option value="0.5">0.5 mm</option>
+            <option value="1" selected>1 mm</option><option value="5">5 mm</option><option value="10">10 mm</option>
+          </select>
+          <button type="button" class="jog-btn" data-dir="1">Extend +</button>
+        </div>
+        <label class="free"><input type="checkbox" class="free-jog" /> Free jog (soft limits off for this motor)</label>
+        <label class="free rev"><input type="checkbox" class="reverse" /> Reverse direction (tick if “Extend +” retracts)</label>
+        <div class="row limits">
+          <button type="button" class="set-min">Set lower limit here</button>
+          <button type="button" class="set-max">Set upper limit here</button>
+          <button type="button" class="reset-lim">Reset limits</button>
+        </div>
+        <form class="goto">
+          <input type="number" step="any" class="ext-input" placeholder="extension mm" />
+          <button type="submit">Go to extension</button>
+        </form>
+        <div class="calib">
+          <h3>Calibration <span class="cal-mode"></span></h3>
+          <form class="cal-form">
+            <label class="cal-field">Nut position, mm <small>(blank = where it is now)</small>
+              <input type="number" step="any" class="cal-nut" placeholder="now" /></label>
+            <label class="cal-field">Measured extension, mm
+              <input type="number" step="any" class="cal-input" placeholder="e.g. 172.5" /></label>
+            <button type="submit">Record point</button>
+          </form>
+          <form class="nut-form">
+            <label class="cal-field">The nut is really at, mm
+              <input type="number" step="any" class="nut-input" placeholder="e.g. 12.5" /></label>
+            <button type="submit">Nut is here</button>
+          </form>
+          <p class="cal-problem" hidden></p>
+          <table class="cal-table">
+            <thead><tr><th>Nut</th><th>Measured</th><th>Model</th><th>Diff</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="hint cal-hint">Measure the lift's extension, type it in and record it. Leave the nut blank to record at the nut's current position, or type a nut position (mm of travel) to enter a point by hand without moving. With 2 or more points, the extension shown above and “Go to extension” use your measurements. <b>Nut is here</b> corrects where the app thinks the nut is (limits and points keep their physical places).</p>
+        </div>
+      </section>
+    </template>
+
+    <script src="libs/socket.io.min.js"></script>
+    <script src="libs/arduino.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
