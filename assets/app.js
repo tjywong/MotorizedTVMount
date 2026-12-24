@@ -88,6 +88,11 @@ ui.on_message('status', (data) => {
   $('#busy').textContent = data.busy ? 'moving' : 'idle';
   $('#busy').className = 'pill ' + (data.busy ? 'moving' : 'idle');
   $('#estop-banner').hidden = !data.estop;
+  $('#stall-banner').hidden = !data.stall;
+  if (data.stall) {
+    const which = data.stall_which || [];
+    $('#stall-which').textContent = which.length ? 'Lift ' + which.join(' and ') : 'A lift';
+  }
   if (data.tracking) drawTracking(data.tracking, data);
   for (const m of data.motors) {
     let card = motorCards[m.name];
@@ -367,6 +372,7 @@ function emergencyStop() {
 $('#estop').addEventListener('click', emergencyStop);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') emergencyStop(); });
 $('#estop-clear').addEventListener('click', () => ui.send_message('reset_estop', {}));
+$('#stall-clear').addEventListener('click', () => ui.send_message('reset_stall', {}));
 
 // ---- Control mode and who to follow
 document.querySelectorAll('input[name="mode"]').forEach((r) =>

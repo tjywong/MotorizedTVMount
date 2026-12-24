@@ -203,6 +203,10 @@ h3 { font-size: 0.95rem; margin: 0 0 8px; }
 }
 .estop-banner button { margin-left: auto; font-weight: 600; }
 .estop-banner[hidden] { display: none; }
+.stall-banner {
+  background: color-mix(in srgb, #f59e0b 16%, var(--card));
+  border-color: #f59e0b;
+}
 
 .view-wrap { position: relative; background: #000; border-radius: 8px; overflow: hidden; margin-bottom: 8px; }
 #view { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; cursor: crosshair; }
