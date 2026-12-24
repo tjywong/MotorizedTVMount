@@ -9,6 +9,8 @@ has every control:
   STOP       glides to a stop and returns to manual
   E-STOP     stops both motors at once and switches the drivers off, latched until cleared
              (the optional physical button on the sketch's ESTOP_PIN does the same)
+  Stall      (StallGuard, config.py STALL_*) a lift pushing against something stops both lifts
+             and backs off; latched until cleared on the page
 
 Motors are stepped by sketch/sketch.ino; tracking is in tracker.py.
 
@@ -30,14 +32,14 @@ sys.path.insert(0, HERE)
 import config                                     # noqa: E402
 from console import Console                      # noqa: E402
 from scissor_kinematics import from_config       # noqa: E402
-from unoq_stepper import FakeSketch, connect, home, move_to  # noqa: E402
+from unoq_stepper import FakeSketch, connect, home, move_to, setup_stall_detection  # noqa: E402
 
 DATA_DIR = os.path.join(HERE, "..", "data")      # persists on the board between runs
 OLD_DATA_DIR = os.path.join(HERE, "..", "..", "scissor_motors", "data")
 
 # Console commands that still work while tracking; anything that moves or reconfigures
 # the motors needs manual mode
-ALLOWED_WHILE_TRACKING = {"help", "status", "angle", "calib", "table", "speed", "accel", "tiltmode"}
+ALLOWED_WHILE_TRACKING = {"help", "status", "angle", "calib", "table", "speed", "accel", "tiltmode", "stall"}
 
 
 def adopt_old_data():
@@ -51,6 +53,9 @@ def adopt_old_data():
 def build(call=None):
     lift = from_config()
     mcu, motors = connect(lift.max_steps, call=call)
+    spm = config.STEPS_PER_MM
+    mcu.stall_msg = setup_stall_detection(mcu, config.STALL_THRESHOLD, config.STALL_MIN_SPEED_MM_S * spm,
+                                          config.STALL_BLANK_S, round(config.STALL_BACKOFF_MM * spm))
     console = Console(motors, move_to, home, lift,
                       state_file=os.path.join(DATA_DIR, "motor_state.json"),
                       calibration_dir=os.path.join(DATA_DIR, "calibration"),
@@ -88,6 +93,8 @@ def status_message(st, motors, lift, console, tracker=None, swivel=0.0):
     return {
         "busy": st["busy"],
         "estop": st.get("estop", False),
+        "stall": st.get("stall", False),
+        "stall_which": [m.name for m in motors.values() if st.get("stall_mask", 0) & (1 << m.index)],
         "motors": [{
             "name": m.name,
             "steps": st["pos"][m.index],
@@ -137,6 +144,7 @@ def run_web():
     last_push = [0.0]
     swivel = SwivelRate(console)
     was_estop = [False]
+    was_stall = [False]
 
     def on_status(st):   # every status poll (also during moves); page updates throttled
         tracker.on_status(st)
@@ -144,6 +152,12 @@ def run_web():
         if st["estop"] and not was_estop[0]:
             console.out("[E-STOP] Emergency stop: motors stopped, drivers off. Clear it on the page to continue.")
         was_estop[0] = st["estop"]
+        if st.get("stall") and not was_stall[0]:
+            which = [m.name for m in motors.values() if st.get("stall_mask", 0) & (1 << m.index)]
+            console.out(f"[STALL] Lift {' and '.join(which) or '?'} pushed against something: both lifts stopped "
+                        f"and it backed off {config.STALL_BACKOFF_MM:g} mm. Check nothing is in the way, then clear "
+                        "the stall on the page.")
+        was_stall[0] = st.get("stall", False)
         now = time.monotonic()
         if now - last_push[0] >= 0.15 or not st["busy"]:
             last_push[0] = now
@@ -152,6 +166,7 @@ def run_web():
     mcu.on_status = on_status
     console.load_state()
     console.banner()
+    console.out(mcu.stall_msg)
     if not console.restored:
         console.out("[WARN] Tracking stays off until both lifts have saved limits (Manual: set lower/upper limit).")
 
@@ -184,6 +199,13 @@ def run_web():
         except RuntimeError as e:
             console.out(f"[ERROR] {e}")
 
+    def clear_stall(sid=None, data=None):
+        try:
+            mcu.reset_estop()
+            console.out("Stall cleared. The lifts can move again.")
+        except RuntimeError as e:
+            console.out(f"[ERROR] {e}")
+
     def on_command(sid, data):
         line = str((data or {}).get("line", "")).strip()
         if not line:
@@ -199,6 +221,7 @@ def run_web():
     ui.on_message("command", on_command)
     ui.on_message("estop", emergency_stop)
     ui.on_message("reset_estop", clear_estop)
+    ui.on_message("reset_stall", clear_stall)
     ui.on_message("mode", lambda sid, data: commands.put(("mode", str((data or {}).get("mode", "")))))
     ui.on_message("people", lambda sid, data: commands.put(("people", str((data or {}).get("mode", "")))))
     ui.on_message("reverse", lambda sid, data: commands.put(("reverse", bool((data or {}).get("on")))))
@@ -264,6 +287,7 @@ def run_fake():
     mcu, motors, console, lift = build(call=FakeSketch())
     console.load_state()
     console.banner()
+    console.out(mcu.stall_msg)
     try:
         while True:
             try:

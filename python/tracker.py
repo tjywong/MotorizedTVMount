@@ -89,6 +89,8 @@ class Tracker:
         st = self.mcu.status()
         if st["estop"]:
             return "the emergency stop is on; clear it first"
+        if st.get("stall"):
+            return "a stall was detected; check nothing is in the way and clear it on the page first"
         if st["busy"]:
             return "wait for the current move to finish"
         if not self.console.restored:
@@ -127,6 +129,8 @@ class Tracker:
         self.following = st.get("following", False)
         if st.get("estop") and self.active:
             self.stop("emergency stop")
+        elif st.get("stall") and self.active:
+            self.stop("stall detected: a lift pushed against something")
 
     def info(self) -> dict:
         """Tracking state for the page."""

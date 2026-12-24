@@ -44,6 +44,16 @@ ACCEL_LIMIT_MM_S2 = 200.0
 HOMING_SPEED_MM_S = 2.0
 HOMING_BACKOFF_MM = 1.0     # distance to back off the switch after homing
 
+# ---- Stall detection (TMC2209 StallGuard). Needs the UART and DIAG wiring in README.md and
+# STALLGUARD = true in sketch/sketch.ino. A lift that pushes against something stops both
+# lifts, backs off STALL_BACKOFF_MM, and new moves wait until the stall is cleared on the page.
+# Threshold per lift (0-255, 0 = off): a stall is flagged when the driver's StallGuard reading
+# drops to 2 x this. Find a value with the console's 'sgtest' command, then put it here.
+STALL_THRESHOLD = {"a": 40, "b": 40}
+STALL_MIN_SPEED_MM_S = 3.0  # not checked below this nut speed: StallGuard can't measure load there
+STALL_BLANK_S = 0.15        # ignored for this long after a lift speeds up past that (it's accelerating)
+STALL_BACKOFF_MM = 2.0      # after a stall, the stalled lift reverses this far to release what it hit
+
 # --- Scissor geometry -------------------------------------------------------
 # See scissor_kinematics.py / docs/scissor_layout.png for the diagram and definitions.
 LONG_BAR_MM = 215.0         # long bars, pin-to-pin, crossed at their midpoints (bottom X)
