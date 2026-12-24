@@ -17,6 +17,10 @@
 //   - emergency stop: "estop" from the page, or the physical button on ESTOP_PIN, stops
 //     both motors at once and switches the drivers off. It stays latched until "reset",
 //     and while latched every move and "en 1" is refused.
+//   - stall detection (StallGuard, optional): the drivers are set up over UART and each one's
+//     DIAG pin is watched. If a lift running fast enough for StallGuard to work pushes against
+//     something, both motors stop, that lift backs off a little to release it, and new moves
+//     are refused until "reset". The drivers stay on.
 //
 // Timing: stepping runs in its own thread, one priority level below Bridge's thread.
 // It busy-waits between steps for accurate timing, and Bridge can still interrupt it
@@ -37,10 +41,23 @@
 //   "stop"                                   decelerate to a stop
 //   "halt"                                   stop immediately (may lose steps at speed)
 //   "estop"                                  emergency stop: halt, drivers off, latched
-//   "reset"                                  clear the emergency stop (drivers stay off)
+//   "reset"                                  clear the emergency stop (drivers stay off) and
+//                                            any latched stall
 //   "status"                                 -> "ok busy pos_a pos_b lim_a lim_b en_a en_b halted_mask
-//                                                 max_late_us estop following"
+//                                                 max_late_us estop following stall stall_mask tmc_mask"
 //                                               lim: -1 = no switch, 0 = open, 1 = pressed
+//                                               stall_mask / tmc_mask: bit 0 = a, bit 1 = b
+//                                               (tmc_mask: driver set up over UART and answering)
+// StallGuard commands (error replies when STALLGUARD is false):
+//   "tmcinit"                                set up both drivers over UART -> "ok <a ok> <b ok>"
+//   "sg"                                     StallGuard readings -> "ok <sg_a> <sg_b>" (0-510,
+//                                            lower = more load; -1 = no reply). Works during moves
+//   "sgthrs <m> <0-255>"                     stall threshold: a stall is flagged when the reading
+//                                            drops to 2 x this. 0 = stall detection off
+//   "stallcfg <min_sps> <blank_ms> <backoff>" only check above min_sps (StallGuard can't measure
+//                                            load at low speed), ignore the first blank_ms of
+//                                            each move above that speed, and back the stalled
+//                                            motor off by <backoff> steps
 // Replies start with "ok" or "err".
 
 #include <Arduino_RouterBridge.h>
@@ -52,11 +69,25 @@
 const int8_t ESTOP_PIN = 10;
 const bool ESTOP_NC = false;
 
-// ---- Pins (UNO Q header, 3.3 V logic). D0/D1 are the serial port; leave them free.
+// ---- StallGuard: TMC2209 UART + DIAG pins (wiring in README.md). Set to false to run the
+// drivers in standalone STEP/DIR mode as before; then put driver b's MS1 back on GND.
+const bool STALLGUARD = true;
+// The UART on header pins D0 (RX) / D1 (TX). Current UNO Q cores name it Serial1. (Early
+// cores used Serial1 for the Bridge itself: if the page stops getting status after this
+// change, update the "Arduino UNO Q Board" core.)
+#define TMC_SERIAL Serial1
+const uint32_t TMC_BAUD = 115200;
+const uint8_t TMC_MRES = 5;    // microstepping, now set over UART: 5 = 1/8 (config.py MICROSTEPS = 8)
+const uint8_t TMC_IHOLD = 31;  // standstill current, 0-31 as a share of the Vref-set run current
+                               // (31 = full holding torque, like before)
+
+// ---- Pins (UNO Q header, 3.3 V logic). D0/D1 are the drivers' UART when STALLGUARD is on.
 struct Motor {
   uint8_t stepPin, dirPin, enPin;
   int8_t limitPin;          // -1 = no limit switch. Switch: normally open, pin -> GND
   bool invertDir;           // flip if "+" steps retract instead of extend
+  int8_t diagPin;           // driver's DIAG output (high = stall or driver fault); -1 = not wired
+  uint8_t uartAddr;         // driver's UART address, set by its MS1/MS2 pins (MS1 = bit 0)
   // runtime state
   long position = 0;
   bool enabled = false;
@@ -70,12 +101,16 @@ struct Motor {
   long target = 0;
   float vel = 0;            // steps/s, signed
   uint32_t lastStepAt = 0, nextStepAt = 0;
+  // StallGuard
+  bool tmcOk = false;       // set up over UART and answering
+  uint8_t sgThrs = 0;       // 0 = no stall detection for this motor
+  uint32_t fastSince = 0;   // when it last rose above the minimum speed (0 = below it)
 };
 
 Motor motors[2] = {
-  // step dir en  limit  invert
-  {2, 3, 4, -1, false},    // motor a   (suggested limit pin: 8)
-  {5, 6, 7, -1, false},    // motor b   (suggested limit pin: 9)
+  // step dir en  limit  invert  diag  uart address
+  {2, 3, 4, -1, false,  11,   0},   // motor a: MS1 = GND, MS2 = GND  (suggested limit pin: 8)
+  {5, 6, 7, -1, false,  12,   1},   // motor b: MS1 = 3.3 V, MS2 = GND (suggested limit pin: 9)
 };
 
 // ---- Move state. Shared by the step thread and Bridge's thread: hold motionLock.
@@ -93,6 +128,16 @@ uint32_t nextStepAt = 0;
 uint32_t maxLateUs = 0;
 uint32_t lastControlAt = 0;
 const uint32_t CONTROL_US = 1000;   // follow mode updates its speeds every 1 ms
+
+// Stall detection state (motionLock)
+bool stallLatched = false;
+uint8_t stallMask = 0;
+bool backingOff = false;            // the short reverse move after a stall is running
+float stallMinSps = 600;            // python/config.py sends the real values ("stallcfg")
+uint32_t stallBlankUs = 150000;
+long stallBackoffSteps = 400;
+volatile bool diagHit[2] = {false, false};   // set by the DIAG interrupts
+struct k_mutex tmcLock;             // one UART transaction at a time
 
 static bool atLimit(const Motor &m) {
   return m.limitPin >= 0 && digitalRead(m.limitPin) == LOW;
@@ -144,6 +189,7 @@ static void pulse(Motor &m) {
 static void stopAll() {
   busy = false;
   following = false;
+  backingOff = false;
   for (Motor &m : motors) {
     m.vel = 0;
     m.target = m.position;
@@ -184,6 +230,7 @@ void serviceStep() {
   masterStep();
   if (masterIndex >= profileEnd) {
     busy = false;
+    backingOff = false;
     return;
   }
   uint32_t interval = (uint32_t)(1e6f / speedAt(masterIndex));
@@ -191,9 +238,16 @@ void serviceStep() {
   nextStepAt = (late > 500 ? now : nextStepAt) + interval;
 }
 
+static String startMoveCore(long ta, long tb, float sps, float acc, bool lim);
+
 static String startMove(long ta, long tb, float sps, float acc, bool lim) {
   if (estop) return "err emergency stop is on";
+  if (stallLatched) return "err a stall was detected; clear it first";
   if (busy) return "err busy";
+  return startMoveCore(ta, tb, sps, acc, lim);
+}
+
+static String startMoveCore(long ta, long tb, float sps, float acc, bool lim) {
   if (sps <= 0 || acc <= 0) return "err speed and accel must be > 0";
   long targets[2] = {ta, tb};
   long longest = 0;
@@ -228,6 +282,7 @@ static String startMove(long ta, long tb, float sps, float acc, bool lim) {
 // ---- Follow mode
 static String startTrack(long ta, long tb, float sps, float acc, float ease) {
   if (estop) return "err emergency stop is on";
+  if (stallLatched) return "err a stall was detected; clear it first";
   if (busy && !following) return "err busy";
   if (sps <= 0 || acc <= 0) return "err speed and accel must be > 0";
   long targets[2] = {ta, tb};
@@ -346,6 +401,233 @@ static void decelerateToStop() {
   if (masterIndex + stopSteps < profileEnd) profileEnd = masterIndex + stopSteps;
 }
 
+static bool nextLong(const char *&p, long &out);
+static bool nextFloat(const char *&p, float &out);
+static bool startsWord(const char *&p, const char *word);
+
+// ---- StallGuard: TMC2209 UART (single wire: TX through 1 kOhm and RX both on PDN_UART)
+enum : uint8_t {
+  REG_GCONF = 0x00, REG_GSTAT = 0x01, REG_IFCNT = 0x02, REG_IOIN = 0x06, REG_IHOLD_IRUN = 0x10,
+  REG_TCOOLTHRS = 0x14, REG_SGTHRS = 0x40, REG_SG_RESULT = 0x41, REG_CHOPCONF = 0x6C,
+};
+
+static uint8_t tmcCrc(const uint8_t *d, int n) {
+  uint8_t crc = 0;
+  for (int i = 0; i < n; i++) {
+    uint8_t b = d[i];
+    for (int j = 0; j < 8; j++) {
+      crc = ((crc >> 7) ^ (b & 1)) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+      b >>= 1;
+    }
+  }
+  return crc;
+}
+
+// Read n bytes or give up. Sleeps between polls so the step thread keeps running.
+static bool tmcReadBytes(uint8_t *buf, int n, uint32_t timeoutUs) {
+  uint32_t start = micros();
+  for (int i = 0; i < n;) {
+    if (TMC_SERIAL.available()) {
+      buf[i++] = (uint8_t)TMC_SERIAL.read();
+    } else {
+      if (micros() - start > timeoutUs) return false;
+      k_usleep(50);
+    }
+  }
+  return true;
+}
+
+// Send a datagram and swallow its echo (TX and RX share the wire, so we hear ourselves)
+static bool tmcSend(const uint8_t *d, int n) {
+  while (TMC_SERIAL.available()) TMC_SERIAL.read();
+  TMC_SERIAL.write(d, n);
+  uint8_t echo[8];
+  return tmcReadBytes(echo, n, 5000);
+}
+
+static bool tmcWrite(uint8_t addr, uint8_t reg, uint32_t v) {
+  uint8_t d[8] = {0x05, addr, (uint8_t)(reg | 0x80), (uint8_t)(v >> 24), (uint8_t)(v >> 16),
+                  (uint8_t)(v >> 8), (uint8_t)v, 0};
+  d[7] = tmcCrc(d, 7);
+  return tmcSend(d, 8);
+}
+
+static bool tmcRead(uint8_t addr, uint8_t reg, uint32_t &v) {
+  uint8_t d[4] = {0x05, addr, reg, 0};
+  d[3] = tmcCrc(d, 3);
+  if (!tmcSend(d, 4)) return false;
+  uint8_t r[8];
+  if (!tmcReadBytes(r, 8, 5000)) return false;
+  if (r[0] != 0x05 || r[1] != 0xFF || r[2] != reg || r[7] != tmcCrc(r, 7)) return false;
+  v = ((uint32_t)r[3] << 24) | ((uint32_t)r[4] << 16) | ((uint32_t)r[5] << 8) | r[6];
+  return true;
+}
+
+// TCOOLTHRS: StallGuard reports only while the time between 1/256 microsteps (TSTEP, in
+// 12 MHz clock ticks) is at most this, i.e. above the minimum speed
+static uint32_t tcoolthrsFor(float minSps) {
+  float t = 12e6f / ((float)(1 << TMC_MRES) * (minSps > 1 ? minSps : 1));
+  return t > 0xFFFFF ? 0xFFFFF : (uint32_t)t;
+}
+
+// Set one driver up for UART control, StealthChop and StallGuard. Call without motionLock.
+static bool tmcConfigure(int k) {
+  Motor &m = motors[k];
+  k_mutex_lock(&tmcLock, K_FOREVER);
+  uint32_t ioin = 0, before = 0, after = 0;
+  bool ok = tmcRead(m.uartAddr, REG_IOIN, ioin) && (ioin >> 24) == 0x21   // TMC2209 version
+            && tmcRead(m.uartAddr, REG_IFCNT, before);
+  if (ok) {
+    // GCONF: current from the Vref pot (I_scale_analog), PDN_UART pin is the UART (pdn_disable),
+    // microsteps from MRES (mstep_reg_select), step pulse filter on; en_SpreadCycle = 0, i.e.
+    // StealthChop, which the TMC2209's StallGuard needs
+    tmcWrite(m.uartAddr, REG_GCONF, 0x01 | 0x40 | 0x80 | 0x100);
+    tmcWrite(m.uartAddr, REG_CHOPCONF, 0x10000053UL | ((uint32_t)TMC_MRES << 24));
+    tmcWrite(m.uartAddr, REG_IHOLD_IRUN, (1UL << 16) | (31UL << 8) | TMC_IHOLD);
+    tmcWrite(m.uartAddr, REG_TCOOLTHRS, tcoolthrsFor(stallMinSps));
+    tmcWrite(m.uartAddr, REG_SGTHRS, m.sgThrs);
+    tmcWrite(m.uartAddr, REG_GSTAT, 0x07);              // clear the reset / fault flags
+    // The interface counter goes up once per write it accepted
+    ok = tmcRead(m.uartAddr, REG_IFCNT, after) && (uint8_t)(after - before) == 6;
+  }
+  m.tmcOk = ok;
+  k_mutex_unlock(&tmcLock);
+  return ok;
+}
+
+// Once a second (from loop()): set up drivers that lost their settings, e.g. because the
+// 12 V supply went off and back on, which resets them
+static void tmcHealthCheck() {
+  for (int k = 0; k < 2; k++) {
+    Motor &m = motors[k];
+    k_mutex_lock(&tmcLock, K_FOREVER);
+    uint32_t gstat = 0;
+    bool answered = tmcRead(m.uartAddr, REG_GSTAT, gstat);
+    k_mutex_unlock(&tmcLock);
+    if (!answered) {
+      m.tmcOk = false;
+    } else if (!m.tmcOk || (gstat & 1)) {               // GSTAT bit 0: the driver was reset
+      tmcConfigure(k);
+    }
+  }
+}
+
+static int tmcSgResult(int k) {
+  k_mutex_lock(&tmcLock, K_FOREVER);
+  uint32_t v = 0;
+  bool ok = tmcRead(motors[k].uartAddr, REG_SG_RESULT, v);
+  k_mutex_unlock(&tmcLock);
+  return ok ? (int)(v & 0x3FF) : -1;
+}
+
+static void diagIsrA() { diagHit[0] = true; }
+static void diagIsrB() { diagHit[1] = true; }
+
+// How fast a motor is being stepped right now (steps/s). Call with motionLock held.
+static float motorSps(const Motor &m) {
+  if (!busy) return 0;
+  if (following) return fabsf(m.vel);
+  if (m.halted || m.done >= m.count || masterTotal == 0) return 0;
+  return speedAt(masterIndex) * (float)m.count / (float)masterTotal;
+}
+
+// A lift pushed against something: stop both, reverse the stalled one a little to release
+// it, and refuse new moves until "reset". Call with motionLock held.
+static void onStall(int k) {
+  Motor &m = motors[k];
+  int dir = m.dir;                                       // the way it was going
+  stallLatched = true;
+  stallMask |= (uint8_t)(1 << k);
+  stopAll();
+  long goal[2] = {motors[0].position, motors[1].position};
+  goal[k] = clampToLimits(m, m.position - (long)dir * stallBackoffSteps);
+  float sps = stallMinSps * 0.5f;                        // below the checking speed: can't re-trigger
+  if (goal[k] != m.position && m.enabled) {
+    backingOff = true;
+    if (!startMoveCore(goal[0], goal[1], sps, sps * 5, true).startsWith("ok")) backingOff = false;
+  }
+}
+
+// Check the DIAG pins. Call with motionLock held, often (each pass of the step thread).
+static void checkStalls() {
+  uint32_t now = micros();
+  for (int k = 0; k < 2; k++) {
+    Motor &m = motors[k];
+    bool armed = false;
+    if (m.sgThrs && m.tmcOk && m.enabled && !backingOff && motorSps(m) >= stallMinSps) {
+      if (m.fastSince == 0) m.fastSince = now | 1;
+      armed = (now - m.fastSince) >= stallBlankUs;
+    } else {
+      m.fastSince = 0;
+    }
+    bool hit = diagHit[k] || (m.diagPin >= 0 && digitalRead(m.diagPin) == HIGH);
+    diagHit[k] = false;
+    if (armed && hit) {
+      onStall(k);
+      return;
+    }
+  }
+}
+
+// Commands that talk to the drivers over UART. Handled outside motionLock so a running
+// move keeps its timing. Returns false if the line isn't one of them.
+static bool handleTmcCommand(const char *p, String &reply) {
+  const char *q = p;
+  if (startsWord(q, "tmcinit")) {
+    if (!STALLGUARD) { reply = "err stall detection is off in sketch.ino (STALLGUARD)"; return true; }
+    bool a = tmcConfigure(0), b = tmcConfigure(1);
+    reply = String("ok ") + (a ? "1 " : "0 ") + (b ? "1" : "0");
+    return true;
+  }
+  if (startsWord(q, "sg")) {
+    if (!STALLGUARD) { reply = "err stall detection is off in sketch.ino (STALLGUARD)"; return true; }
+    reply = String("ok ") + tmcSgResult(0) + " " + tmcSgResult(1);
+    return true;
+  }
+  if (startsWord(q, "sgthrs")) {
+    long m, thr;
+    if (!nextLong(q, m) || !nextLong(q, thr) || m < 0 || m > 1 || thr < 0 || thr > 255) {
+      reply = "err usage: sgthrs <0|1> <0-255>";
+      return true;
+    }
+    k_mutex_lock(&motionLock, K_FOREVER);
+    motors[m].sgThrs = (uint8_t)thr;
+    k_mutex_unlock(&motionLock);
+    if (STALLGUARD && motors[m].tmcOk) {
+      k_mutex_lock(&tmcLock, K_FOREVER);
+      tmcWrite(motors[m].uartAddr, REG_SGTHRS, (uint32_t)thr);
+      k_mutex_unlock(&tmcLock);
+    }
+    reply = "ok";
+    return true;
+  }
+  if (startsWord(q, "stallcfg")) {
+    float minSps;
+    long blankMs, backoff;
+    if (!nextFloat(q, minSps) || !nextLong(q, blankMs) || !nextLong(q, backoff) || minSps <= 0 ||
+        blankMs < 0 || backoff < 0) {
+      reply = "err usage: stallcfg <min_sps> <blank_ms> <backoff_steps>";
+      return true;
+    }
+    k_mutex_lock(&motionLock, K_FOREVER);
+    stallMinSps = minSps;
+    stallBlankUs = (uint32_t)blankMs * 1000;
+    stallBackoffSteps = backoff;
+    k_mutex_unlock(&motionLock);
+    if (STALLGUARD) {
+      for (Motor &m : motors) {
+        if (!m.tmcOk) continue;
+        k_mutex_lock(&tmcLock, K_FOREVER);
+        tmcWrite(m.uartAddr, REG_TCOOLTHRS, tcoolthrsFor(minSps));
+        k_mutex_unlock(&tmcLock);
+      }
+    }
+    reply = "ok";
+    return true;
+  }
+  return false;
+}
+
 // ---- Command parsing helpers
 static bool nextLong(const char *&p, long &out) {
   char *end;
@@ -381,7 +663,10 @@ static String handleCommand(const char *p) {
     r += String((motors[0].halted ? 1 : 0) | (motors[1].halted ? 2 : 0)) + " ";
     r += String((long)maxLateUs) + " ";
     r += estop ? "1 " : "0 ";
-    r += following ? "1" : "0";
+    r += following ? "1 " : "0 ";
+    r += stallLatched ? "1 " : "0 ";
+    r += String(stallMask) + " ";
+    r += String((motors[0].tmcOk ? 1 : 0) | (motors[1].tmcOk ? 2 : 0));
     return r;
   }
   if (startsWord(p, "move")) {
@@ -398,18 +683,28 @@ static String handleCommand(const char *p) {
       return "err usage: track <ta> <tb> <max_sps> <accel> <ease>";
     return startTrack(ta, tb, sps, acc, ease);
   }
-  if (startsWord(p, "stop")) { decelerateToStop(); return "ok"; }
+  if (startsWord(p, "stop")) {
+    if (!backingOff) decelerateToStop();    // let the release move after a stall finish
+    return "ok";
+  }
   if (startsWord(p, "halt")) { stopAll(); return "ok"; }
   if (startsWord(p, "estop")) { triggerEstop(); return "ok"; }
   if (startsWord(p, "reset")) {
     if (estopPressed()) return "err the emergency stop button is still pressed";
     estop = false;
+    stallLatched = false;
+    stallMask = 0;
     return "ok";
   }
   if (startsWord(p, "en")) {
     long m, on;
     if (!nextLong(p, m) || !nextLong(p, on) || m < 0 || m > 1) return "err usage: en <0|1> <0|1>";
     if (on && estop) return "err emergency stop is on";
+    if (on && STALLGUARD && motors[m].uartAddr != 0 && !motors[m].tmcOk)
+      // Its MS1/MS2 pins now hold its UART address; without the UART settings they'd select
+      // the wrong microstepping, and the lift would move the wrong distance
+      return String("err motor ") + (m == 0 ? "a" : "b") +
+             ": driver isn't answering on the UART (check the D0/D1 wiring); not enabling it";
     if (!on && busy) stopAll();               // never keep stepping a driver that is switched off
     setEnabled(motors[m], on != 0);
     return "ok";
@@ -447,8 +742,18 @@ static String handleCommand(const char *p) {
 String motor_cmd(String line) {
   char buf[128];
   line.toCharArray(buf, sizeof(buf));
+  const char *p = buf;
+  while (*p == ' ') p++;
+  String reply;
+  if (handleTmcCommand(p, reply)) return reply;
+  // "en <m> 1": set the driver up over UART first if it isn't (outside the lock: it takes a few ms)
+  if (STALLGUARD && strncmp(p, "en ", 3) == 0) {
+    int m = atoi(p + 3);
+    const char *on = strchr(p + 3, ' ');
+    if ((m == 0 || m == 1) && on && atoi(on) == 1 && !motors[m].tmcOk) tmcConfigure(m);
+  }
   k_mutex_lock(&motionLock, K_FOREVER);
-  String reply = handleCommand(buf);
+  reply = handleCommand(buf);
   k_mutex_unlock(&motionLock);
   return reply;
 }
@@ -466,6 +771,7 @@ static void stepThread(void *, void *, void *) {
   while (true) {
     k_mutex_lock(&motionLock, K_FOREVER);
     if (!estop && estopPressed()) triggerEstop();
+    if (STALLGUARD && busy) checkStalls();
     bool moving = busy;
     uint32_t due = following ? nextFollowDue() : nextStepAt;
     k_mutex_unlock(&motionLock);
@@ -496,6 +802,21 @@ void setup() {
   }
   if (ESTOP_PIN >= 0) pinMode(ESTOP_PIN, INPUT_PULLUP);
 
+  k_mutex_init(&tmcLock);
+  if (STALLGUARD) {
+    if (motors[0].diagPin >= 0) {
+      pinMode(motors[0].diagPin, INPUT_PULLDOWN);
+      attachInterrupt(digitalPinToInterrupt(motors[0].diagPin), diagIsrA, RISING);
+    }
+    if (motors[1].diagPin >= 0) {
+      pinMode(motors[1].diagPin, INPUT_PULLDOWN);
+      attachInterrupt(digitalPinToInterrupt(motors[1].diagPin), diagIsrB, RISING);
+    }
+    TMC_SERIAL.begin(TMC_BAUD);
+    tmcConfigure(0);          // drivers without 12 V yet are set up later (loop / "en")
+    tmcConfigure(1);
+  }
+
   k_thread_stack_t *stack = k_thread_stack_alloc(STEP_THREAD_STACK_SIZE, 0);
   if (stack) {
     k_tid_t tid = k_thread_create(&stepThreadData, stack, STEP_THREAD_STACK_SIZE, stepThread,
@@ -508,5 +829,11 @@ void setup() {
 }
 
 void loop() {
-  // Nothing to do: stepping has its own thread and Bridge handles commands.
+  // Stepping has its own thread and Bridge handles commands. Here: keep the drivers set up.
+  static uint32_t lastCheck = 0;
+  if (STALLGUARD && millis() - lastCheck >= 1000) {
+    lastCheck = millis();
+    tmcHealthCheck();
+  }
+  delay(10);
 }
